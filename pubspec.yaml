@@ -1,0 +1,52 @@
+name: flutter_future_eyes
+description: "تطبيق النظارة الذكية للمكفوفين - Future Eyes Smart Glasses App"
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.9.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+
+  # State Management
+  flutter_bloc: ^9.1.1
+  equatable: ^2.0.7
+
+  # Text-to-Speech (Offline Arabic Voice Alerts)
+  flutter_tts: ^4.2.5
+
+  # Camera (Live Feed)
+  camera: ^0.11.0
+
+  # YOLOv8 TFLite Object Detection (Offline)
+  tflite_flutter: 0.10.3
+  image: ^4.1.7
+
+  # Storage & Utilities
+  path_provider: ^2.1.5
+  shared_preferences: ^2.3.5
+
+  # Haptic Feedback
+  vibration: ^3.0.0
+
+  # Icons
+  cupertino_icons: ^1.0.8
+
+  # Runtime Permissions (Camera)
+  permission_handler: ^11.3.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/labels/labels.txt
+    - assets/model/model.tflite

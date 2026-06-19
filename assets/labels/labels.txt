@@ -1,0 +1,26 @@
+1000_rial
+100_rial
+200_rial
+500_rial
+Pole
+backpack
+bicycle
+bus
+car
+cat
+cell phone
+chair
+cup
+dining table
+dog
+handbag
+laptop
+motorcycle
+person
+pothole
+potted plant
+remote
+stair
+stairs
+toilet
+truck
