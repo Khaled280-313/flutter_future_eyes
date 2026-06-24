@@ -101,18 +101,32 @@ void _worker(SendPort main) async {
         continue;
       }
       try {
-        // 1. بناء tensor 4D [1,640,640,3] — مطلوب لـ tflite_flutter
-        final input = _buildTensor(msg);
+        // 1. الوصول المباشر لـ Float32List الخاص بـ input tensor لمنع الـ memory allocation (Zero Copy)
+        final inputTensor = interp.getInputTensor(0);
+        final inputData = inputTensor.data;
+        final inputFloat32 = inputData.buffer.asFloat32List(
+          inputData.offsetInBytes,
+          inputData.lengthInBytes ~/ 4,
+        );
 
-        // 2. output [1, 30, 8400]
-        final s = outShape!;
-        final out = [List.generate(s[1], (_) => List.filled(s[2], 0.0))];
+        // 2. تحويل الـ YUV إلى RGB مباشرة في الـ buffer
+        _fillInputTensor(inputFloat32, msg);
 
-        // 3. استدلال
-        interp!.run(input, out);
+        // 3. استدعاء الموديل
+        interp.invoke();
 
-        // 4. تحليل
-        msg.reply.send(_parse(out[0], s[2]));
+        // 4. قراءة المخرجات مباشرة من الـ output tensor بدون إنشاء مصفوفات جديدة
+        final outputTensor = interp.getOutputTensor(0);
+        final outputData = outputTensor.data;
+        final outputFloat32 = outputData.buffer.asFloat32List(
+          outputData.offsetInBytes,
+          outputData.lengthInBytes ~/ 4,
+        );
+
+        // 5. تحليل المخرجات المسطحة
+        final s = outShape;
+        final results = _parseFlat(outputFloat32, s[2]);
+        msg.reply.send(results);
       } catch (e) {
         log('❌ Inference error: $e');
         msg.reply.send(<String>[]);
@@ -121,43 +135,65 @@ void _worker(SendPort main) async {
   }
 }
 
-/// بناء tensor [1,640,640,3] بتحويل YUV→RGB يدوي + resize + /255
-/// tflite_flutter يحتاج nested List لتحديد الأبعاد (4D)
-List<List<List<List<double>>>> _buildTensor(_InfReq d) {
+/// تحويل YUV→RGB وتعبئة الـ Tensor مباشرة دون أي Allocation جديد (O(1) memory)
+void _fillInputTensor(Float32List dest, _InfReq d) {
   const sz = 640;
-  return [List.generate(sz, (y) {
-    final srcY = (y * d.h) ~/ sz;
-    final pUV = (srcY >> 1) * d.uvStride;
-    return List.generate(sz, (x) {
-      final srcX = (x * d.w) ~/ sz;
-      final yVal = d.yB[srcY * d.yStride + srcX];
-      final uvOff = pUV + (srcX >> 1) * d.uvPixStride;
-      final u = d.uB[uvOff];
-      final v = d.vB[uvOff];
-      final rf = yVal + 1.402 * (v - 128);
-      final gf = yVal - 0.344136 * (u - 128) - 0.714136 * (v - 128);
-      final bf = yVal + 1.772 * (u - 128);
-      return [
-        (rf < 0 ? 0 : rf > 255 ? 255 : rf) / 255.0,
-        (gf < 0 ? 0 : gf > 255 ? 255 : gf) / 255.0,
-        (bf < 0 ? 0 : bf > 255 ? 255 : bf) / 255.0,
-      ];
-    });
-  })];
+  int destIdx = 0;
+  final yBytes = d.yB;
+  final uBytes = d.uB;
+  final vBytes = d.vB;
+  final yStride = d.yStride;
+  final uvStride = d.uvStride;
+  final uvPixStride = d.uvPixStride;
+  final w = d.w;
+  final h = d.h;
+
+  for (int y = 0; y < sz; y++) {
+    final srcY = (y * h) ~/ sz;
+    final yRowOffset = srcY * yStride;
+    final pUV = (srcY >> 1) * uvStride;
+
+    for (int x = 0; x < sz; x++) {
+      final srcX = (x * w) ~/ sz;
+      final yVal = yBytes[yRowOffset + srcX];
+      final uvOff = pUV + (srcX >> 1) * uvPixStride;
+      final uVal = uBytes[uvOff];
+      final vVal = vBytes[uvOff];
+
+      // معادلات تحويل الألوان BT.601
+      final rVal = yVal + 1.402 * (vVal - 128);
+      final gVal = yVal - 0.344136 * (uVal - 128) - 0.714136 * (vVal - 128);
+      final bVal = yVal + 1.772 * (uVal - 128);
+
+      // تقييد القيم بين 0 و 1 وتخزينها مباشرة في الـ Float32List
+      dest[destIdx++] = (rVal < 0 ? 0.0 : rVal > 255 ? 1.0 : rVal / 255.0);
+      dest[destIdx++] = (gVal < 0 ? 0.0 : gVal > 255 ? 1.0 : gVal / 255.0);
+      dest[destIdx++] = (bVal < 0 ? 0.0 : bVal > 255 ? 1.0 : bVal / 255.0);
+    }
+  }
 }
 
-// ─── تحليل [30, 8400] ───
-List<String> _parse(List<List<double>> rows, int nAnchors) {
+// ─── تحليل مصفوفة المخرجات المسطحة [30, 8400] ───
+List<String> _parseFlat(Float32List rows, int nAnchors) {
   final Set<String> found = {};
-  const thr = 0.45;
+  const double thr = 0.45;
   const lbl = CustomYoloService.labels;
+  
   for (int a = 0; a < nAnchors; a++) {
-    double best = 0; int bc = -1;
+    double best = 0.0;
+    int bc = -1;
     for (int c = 0; c < 26; c++) {
-      final s = rows[4 + c][a];
-      if (s > best) { best = s; bc = c; }
+      // الحصول على قيمة الثقة للكلاس الحالي (الصف رقم 4 + c) في العمود a
+      // الفهرس المسطح = (الصف * عدد الأعمدة) + العمود
+      final s = rows[(4 + c) * nAnchors + a];
+      if (s > best) {
+        best = s;
+        bc = c;
+      }
     }
-    if (best > thr && bc >= 0) found.add(lbl[bc]);
+    if (best > thr && bc >= 0) {
+      found.add(lbl[bc]);
+    }
   }
   return found.toList();
 }

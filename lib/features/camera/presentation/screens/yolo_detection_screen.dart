@@ -110,9 +110,9 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
   String _statusText = 'جارٍ التحميل...';
   bool _isInitializing = true;
 
-  // ─── Frame throttle: process 1 out of every 6 frames ───
+  // ─── Frame throttle: process 1 out of every 2 frames ───
   int _frameCounter = 0;
-  static const int _frameSkip = 5; // nested List → تخطي أكثر لتقليل GC
+  static const int _frameSkip = 1; // Zero-copy optimization allows processing every frame without GC pressure
 
   @override
   void initState() {
