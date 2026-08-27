@@ -1,44 +1,28 @@
-import 'package:shared_preferences/shared_preferences.dart';
+import '../../../../core/services/database_service.dart';
 import '../../domain/models/user_profile.dart';
 
-/// مستودع بيانات المستخدم — التخزين المحلي
-/// User data repository using SharedPreferences
+/// مستودع بيانات المستخدم — التخزين المحلي باستخدام SQLite
+/// User data repository using SQLite via DatabaseService
 class UserRepository {
-  static const String _nameKey = 'user_name';
-  static const String _emergencyKey = 'user_emergency_number';
+  final DatabaseService _dbService = DatabaseService();
 
   /// حفظ بيانات المستخدم
   Future<void> saveUser(UserProfile user) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_nameKey, user.name);
-    await prefs.setString(_emergencyKey, user.emergencyNumber);
+    await _dbService.saveUserProfile(user);
   }
 
   /// تحميل بيانات المستخدم
   Future<UserProfile?> loadUser() async {
-    final prefs = await SharedPreferences.getInstance();
-    final name = prefs.getString(_nameKey);
-    final emergencyNumber = prefs.getString(_emergencyKey);
-
-    if (name != null && emergencyNumber != null) {
-      return UserProfile(
-        name: name,
-        emergencyNumber: emergencyNumber,
-      );
-    }
-    return null;
+    return await _dbService.getUserProfile();
   }
 
   /// التحقق مما إذا كان المستخدم مسجلاً
   Future<bool> isRegistered() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.containsKey(_nameKey);
+    return await _dbService.hasUserProfile();
   }
 
   /// حذف بيانات المستخدم
   Future<void> clearUser() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_nameKey);
-    await prefs.remove(_emergencyKey);
+    await _dbService.deleteUserProfile();
   }
 }

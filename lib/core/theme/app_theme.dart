@@ -11,7 +11,7 @@ class AppTheme {
   static const Color accentGreen = Color(0xFF00FF00); // Success feedback
   static const Color accentRed = Color(0xFFFF0000); // Error feedback
   static const Color grey = Color(0xFF888888);
-
+  static const Color accentYellow = Color(0xFFFFFF00); // Warning feedback
   // ─── Font Sizes (extra large for accessibility) ───
   static const double fontSizeSmall = 24.0;
   static const double fontSizeMedium = 28.0;

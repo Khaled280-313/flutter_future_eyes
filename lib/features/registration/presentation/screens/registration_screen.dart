@@ -74,6 +74,10 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
           } else if (state is RegistrationLoaded) {
             _nameController.text = state.user.name;
             _emergencyController.text = state.user.emergencyNumber;
+            // إذا كانت البيانات مسجلة مسبقاً، تخطي شاشة التسجيل وانتقل مباشرة إلى شاشة الإعدادات
+            if (context.mounted) {
+              Navigator.pushReplacementNamed(context, '/settings');
+            }
           }
         },
         child: BlocBuilder<RegistrationBloc, RegistrationState>(

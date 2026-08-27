@@ -1,31 +1,21 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_future_eyes/core/services/haptic_service.dart';
 import 'package:flutter_future_eyes/features/camera/domain/services/yolo_custom_service.dart';
+import 'package:flutter_future_eyes/features/camera/domain/services/face_recognition_service.dart';
 import 'package:flutter_tts/flutter_tts.dart';
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../../../../core/theme/app_theme.dart';
 
-
-
-
 // ╔══════════════════════════════════════════════════════════════════════════════╗
-// ║  شاشة كشف الأجسام بالذكاء الاصطناعي — عيون المستقبل                        ║
-// ║  Real-Time YOLO Object Detection Screen for Visually Impaired Users        ║
-// ║                                                                            ║
-// ║  Features:                                                                 ║
-// ║  1. Real-time offline YOLOv8 TFLite object detection via device camera     ║
-// ║  2. Arabic voice alerts via flutter_tts (100% offline)                     ║
-// ║  3. Smart debounce (4s) — prevents repetitive audio alerts                 ║
-// ║  4. Priority logic — safety hazards announced FIRST                        ║
-// ║  5. Full accessibility: Semantics, haptic feedback, high-contrast UI       ║
+// ║  شاشة كشف الأجسام بالذكاء الاصطناعي والتعرف على الوجوه — عيون المستقبل          ║
+// ║  Real-Time YOLO & Face Recognition Screen for Visually Impaired Users      ║
 // ╚══════════════════════════════════════════════════════════════════════════════╝
 
-/// ─────────────────────────────────────────────────────────────────────────────
-/// قاموس ترجمة الكلاسات إلى تنبيهات صوتية عربية
-/// Arabic voice alert mapping for each detected object class
-/// ─────────────────────────────────────────────────────────────────────────────
 const Map<String, String> _arabicAlerts = {
   '1000_rial': 'ألف ريال يمني',
   '100_rial': 'مئة ريال يمني',
@@ -55,26 +45,18 @@ const Map<String, String> _arabicAlerts = {
   'truck': 'احذر، شاحنة قريبة',
 };
 
-/// ─────────────────────────────────────────────────────────────────────────────
-/// مجموعة الأجسام الخطرة — الأولوية القصوى في الإعلان الصوتي
-/// Safety-critical objects: these get announced FIRST in priority queue
-/// ─────────────────────────────────────────────────────────────────────────────
 const Set<String> _safetyHazards = {
-  'pothole', // حفرة في الطريق
-  'Pole', // عمود
-  'stairs', // درج
-  'stair', // درج (مفرد)
-  'car', // سيارة
-  'bus', // حافلة
-  'truck', // شاحنة
-  'motorcycle', // دراجة نارية
-  'bicycle', // دراجة هوائية
+  'pothole',
+  'Pole',
+  'stairs',
+  'stair',
+  'car',
+  'bus',
+  'truck',
+  'motorcycle',
+  'bicycle',
 };
 
-/// ─────────────────────────────────────────────────────────────────────────────
-/// شاشة الكشف الذكي
-/// Main YOLO Detection Screen Widget
-/// ─────────────────────────────────────────────────────────────────────────────
 class YoloDetectionScreen extends StatefulWidget {
   const YoloDetectionScreen({super.key});
 
@@ -84,35 +66,40 @@ class YoloDetectionScreen extends StatefulWidget {
 
 class _YoloDetectionScreenState extends State<YoloDetectionScreen>
     with WidgetsBindingObserver {
-  // ─── Core services ───
-  late CustomYoloService _yoloService;
-  late FlutterTts _tts;
+  // ─── الخدمات الأساسية ───
+  CustomYoloService? _yoloService;
+  FaceRecognitionService? _faceRecognitionService;
+  final FlutterTts _tts = FlutterTts();
   final HapticService _haptic = HapticService();
 
-  // ─── Camera ───
+  // ─── الكاميرا ───
   CameraController? _cameraController;
   List<CameraDescription> _cameras = [];
   bool _isCameraInitialized = false;
 
-  // ─── YOLO Model ───
+  // ─── حالة الكشف والموديل ───
   bool _isModelLoaded = false;
   bool _isDetecting = false;
   List<Map<String, dynamic>> _detections = [];
 
-  // ─── Debounce Logic ───
-  // آلية منع التكرار: كل كلاس يُعلن عنه مرة واحدة فقط كل 4 ثوانٍ
-  // Each class is announced once, then silenced for [_debounceDuration]
-  // This prevents overwhelming the visually impaired user with repeated alerts
+  // ─── منع التكرار (Debounce) وتتبع الكائنات النشطة ───
   static const Duration _debounceDuration = Duration(seconds: 4);
   final Map<String, DateTime> _lastAnnouncedTime = {};
+  final Map<String, int> _tagMissingFrames = {};
 
-  // ─── UI State ───
+  // ─── واجهة المستخدم ───
   String _statusText = 'جارٍ التحميل...';
   bool _isInitializing = true;
 
-  // ─── Frame throttle: process 1 out of every 2 frames ───
-  int _frameCounter = 0;
-  static const int _frameSkip = 1; // Zero-copy optimization allows processing every frame without GC pressure
+  // ─── تخطي الإطارات الزمني (Time-based Throttling) ───
+  DateTime _lastProcessTime = DateTime.fromMillisecondsSinceEpoch(0);
+  static const Duration _throttleDuration = Duration(milliseconds: 100); // 10 FPS max
+
+  // ─── مخازن مؤقتة مخصصة مسبقاً لمنع استدعاء متحكم الذاكرة (GC) ───
+  Uint8List? _yBuffer;
+  Uint8List? _uBuffer;
+  Uint8List? _vBuffer;
+  Uint8List? _nv21Buffer;
 
   @override
   void initState() {
@@ -121,21 +108,13 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
     _initializeAll();
   }
 
-  /// ─────────────────────────────────────────────────────────────────────────
-  /// تهيئة جميع الخدمات: TTS + YOLO Model + Camera
-  /// Initialize all services in sequence
-  /// ─────────────────────────────────────────────────────────────────────────
+  /// تهيئة الكاميرا والـ TTS ونموذجي YOLO و Face Recognition
   Future<void> _initializeAll() async {
     try {
       await _initTts();
 
-      // ─── طلب صلاحية الكاميرا (Runtime Permission) ───
-      // Android 6.0+ requires explicit runtime permission request.
-      // Without this, the camera stream silently fails.
       final cameraStatus = await Permission.camera.request();
-
       if (!cameraStatus.isGranted) {
-        // User denied camera permission — inform them via TTS and UI
         if (mounted) {
           setState(() {
             _isInitializing = false;
@@ -167,41 +146,34 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
     }
   }
 
-  /// ─────────────────────────────────────────────────────────────────────────
-  /// تهيئة محرك التحدث الصوتي (عربي، بدون إنترنت)
-  /// Initialize TTS engine: Arabic (ar-SA), rate 0.5, max volume
-  /// ─────────────────────────────────────────────────────────────────────────
   Future<void> _initTts() async {
-    _tts = FlutterTts();
     await _tts.setLanguage('ar-SA');
     await _tts.setSpeechRate(0.5);
     await _tts.setVolume(1.0);
     await _tts.setPitch(1.0);
-    // Use queue mode: new speech waits for current to finish
     await _tts.awaitSpeakCompletion(false);
   }
 
-  /// ─────────────────────────────────────────────────────────────────────────
-  /// تحميل موديل YOLO من الأصول المحلية
-  /// Load YOLOv8 TFLite model from local assets
-  /// ─────────────────────────────────────────────────────────────────────────
   Future<void> _initModel() async {
-    _yoloService = CustomYoloService();
-    await _yoloService.initialize();
+    // تهيئة YOLO
+    final yolo = CustomYoloService();
+    await yolo.initialize();
+    _yoloService = yolo;
+    
+    // تهيئة التعرف على الوجوه
+    final faceRec = FaceRecognitionService();
+    await faceRec.initialize();
+    _faceRecognitionService = faceRec;
+
     _isModelLoaded = true;
   }
 
-  /// ─────────────────────────────────────────────────────────────────────────
-  /// تهيئة الكاميرا الخلفية وبدء بث الإطارات الحية
-  /// Initialize back camera and start streaming frames for detection
-  /// ─────────────────────────────────────────────────────────────────────────
   Future<void> _initCamera() async {
     _cameras = await availableCameras();
     if (_cameras.isEmpty) {
       throw Exception('لا توجد كاميرا متاحة');
     }
 
-    // Use back camera
     final backCamera = _cameras.firstWhere(
       (c) => c.lensDirection == CameraLensDirection.back,
       orElse: () => _cameras.first,
@@ -217,76 +189,279 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
     await _cameraController!.initialize();
     _isCameraInitialized = true;
 
-    // Start processing camera frames for object detection
-    _cameraController!.startImageStream(_onCameraFrame);
+    _startCameraStream();
   }
 
-  /// ─────────────────────────────────────────────────────────────────────────
-  /// معالجة كل إطار من الكاميرا — كشف الأجسام في الوقت الفعلي
-  /// Process each camera frame through YOLO model for real-time detection
-  /// ─────────────────────────────────────────────────────────────────────────
-  void _onCameraFrame(CameraImage image) async {
-    // Throttle: process only 1 frame out of every _frameSkip frames
-    _frameCounter++;
-    if (_frameCounter % _frameSkip != 0) return;
+  /// بدء تدفق الكاميرا وتمرير الإطارات للمعالجة
+  void _startCameraStream() {
+    if (_cameraController != null && _cameraController!.value.isInitialized) {
+      _cameraController!.startImageStream(_onCameraFrame);
+    }
+  }
 
-    // Skip if already detecting or model not loaded (prevent frame overlap)
-    if (_isDetecting || !_isModelLoaded) return;
+  /// معالجة كل إطار كاميرا: YOLO أولاً ثم Face Detection + Recognition إذا تم كشف "شخص"
+  void _onCameraFrame(CameraImage image) {
+    if (_isDetecting || !_isModelLoaded || _yoloService == null || _faceRecognitionService == null) return;
+
+    final now = DateTime.now();
+    if (now.difference(_lastProcessTime) < _throttleDuration) return;
+
     _isDetecting = true;
+    _lastProcessTime = now;
 
+    final int width = image.width;
+    final int height = image.height;
+    final int planesCount = image.planes.length;
+    
+    // تهيئة المخازن عند أول إطار أو عند تغير الأبعاد
+    final int yLen = image.planes[0].bytes.length;
+    final int uLen = planesCount > 1 ? image.planes[1].bytes.length : 0;
+    final int vLen = planesCount > 2 ? image.planes[2].bytes.length : 0;
+
+    if (_yBuffer == null || _yBuffer!.length != yLen) {
+      _yBuffer = Uint8List(yLen);
+      _uBuffer = Uint8List(uLen);
+      _vBuffer = Uint8List(vLen);
+      _nv21Buffer = Uint8List(width * height * 3 ~/ 2);
+    }
+
+    // نسخ البيانات بشكل متزامن وسريع جداً بدون أي حجز ذاكرة جديد
+    _yBuffer!.setRange(0, yLen, image.planes[0].bytes);
+    if (planesCount > 1) {
+      _uBuffer!.setRange(0, uLen, image.planes[1].bytes);
+    }
+    if (planesCount > 2) {
+      _vBuffer!.setRange(0, vLen, image.planes[2].bytes);
+    }
+
+    final int sensorOrientation = _cameraController!.description.sensorOrientation;
+    final int rawFormat = image.format.raw;
+
+    final int yStride = image.planes[0].bytesPerRow;
+    final int uStride = planesCount > 1 ? image.planes[1].bytesPerRow : 0;
+    final int vStride = planesCount > 2 ? image.planes[2].bytesPerRow : 0;
+    final int uPixStride = planesCount > 1 ? (image.planes[1].bytesPerPixel ?? 1) : 1;
+    final int vPixStride = planesCount > 2 ? (image.planes[2].bytesPerPixel ?? 1) : 1;
+
+    // تمرير المخازن المخصصة مسبقاً
+    _runAsyncInference(
+      yBuffer: _yBuffer!,
+      uBuffer: _uBuffer!,
+      vBuffer: _vBuffer!,
+      nv21Buffer: _nv21Buffer!,
+      width: width,
+      height: height,
+      planesCount: planesCount,
+      sensorOrientation: sensorOrientation,
+      rawFormat: rawFormat,
+      yStride: yStride,
+      uStride: uStride,
+      vStride: vStride,
+      uPixStride: uPixStride,
+      vPixStride: vPixStride,
+    );
+  }
+
+  /// معالجة إطار الكاميرا بشكل غير متزامن تماماً على النسخ المخزنة في الذاكرة
+  Future<void> _runAsyncInference({
+    required Uint8List yBuffer,
+    required Uint8List uBuffer,
+    required Uint8List vBuffer,
+    required Uint8List nv21Buffer,
+    required int width,
+    required int height,
+    required int planesCount,
+    required int sensorOrientation,
+    required int rawFormat,
+    required int yStride,
+    required int uStride,
+    required int vStride,
+    required int uPixStride,
+    required int vPixStride,
+  }) async {
     try {
-      final detectedClasses = await _yoloService.detectFromCameraImage(image);
+      // 1. تشغيل كشف الأجسام YOLO على البايتات المنسوخة
+      final detectedResults = await _yoloService!.detectFromYuvPlanes(
+        yB: yBuffer,
+        uB: uBuffer,
+        vB: vBuffer,
+        w: width,
+        h: height,
+        yStride: yStride,
+        uvStride: uStride,
+        uvPixStride: uPixStride,
+      );
+      final List<Map<String, dynamic>> results = List.from(detectedResults);
 
-      if (detectedClasses.isNotEmpty && mounted) {
-        // Create fake detections so UI and TTS still work
-        List<Map<String, dynamic>> results = [];
-        for (var c in detectedClasses) {
-          results.add({'tag': c});
+      // 2. التحقق من وجود "person" لتفعيل كشف الوجوه
+      final hasPerson = results.any((d) => d['tag'] == 'person');
+
+      if (hasPerson && _faceRecognitionService!.isReady) {
+        final inputImage = _inputImageFromYuvPlanes(
+          yBytes: yBuffer,
+          uBytes: uBuffer,
+          vBytes: vBuffer,
+          nv21: nv21Buffer,
+          width: width,
+          height: height,
+          yStride: yStride,
+          uStride: uStride,
+          vStride: vStride,
+          uPixStride: uPixStride,
+          vPixStride: vPixStride,
+          sensorOrientation: sensorOrientation,
+          rawFormat: rawFormat,
+          planesCount: planesCount,
+        );
+
+        if (inputImage != null) {
+          final List<Face> faces = await _faceRecognitionService!.detectFaces(inputImage);
+          
+          for (final face in faces) {
+            // استخراج وتطبيع ملامح الوجه من البايتات المنسوخة
+            final List<double> embedding = _faceRecognitionService!.extractEmbedding(
+              yB: yBuffer,
+              uB: uBuffer,
+              vB: vBuffer,
+              w: width,
+              h: height,
+              yStride: yStride,
+              uvStride: uStride,
+              uvPixStride: uPixStride,
+              portraitBox: face.boundingBox,
+            );
+            
+            if (embedding.isNotEmpty) {
+              final String? name = _faceRecognitionService!.identifyFace(embedding);
+              
+              // أبعاد شاشة المعاينة الطولية
+              final double screenW = height.toDouble();
+              final double screenH = width.toDouble();
+
+              if (name != null) {
+                // وجه معروف ومطابق
+                results.add({
+                  'tag': 'face_$name',
+                  'confidence': 1.0,
+                  'x1': face.boundingBox.left / screenW,
+                  'y1': face.boundingBox.top / screenH,
+                  'x2': face.boundingBox.right / screenW,
+                  'y2': face.boundingBox.bottom / screenH,
+                  'isFace': true,
+                  'name': name,
+                });
+              } else {
+                // وجه غريب غير معروف -> حفظ في الذاكرة المؤقتة
+                _faceRecognitionService!.updateLatestUnknownFace(embedding);
+                
+                results.add({
+                  'tag': 'face_unknown',
+                  'confidence': 1.0,
+                  'x1': face.boundingBox.left / screenW,
+                  'y1': face.boundingBox.top / screenH,
+                  'x2': face.boundingBox.right / screenW,
+                  'y2': face.boundingBox.bottom / screenH,
+                  'isFace': true,
+                  'name': 'شخص غريب',
+                });
+              }
+            }
+          }
         }
-        
+      }
+
+      if (mounted) {
         setState(() {
           _detections = results;
         });
-        // Process detections with priority and debounce logic
         _processDetections(results);
-      } else if (mounted) {
-        setState(() {
-          _detections = [];
-        });
       }
     } catch (e) {
-      // Silently handle frame processing errors to keep stream alive
-      debugPrint('Detection error: $e');
+      debugPrint('Detection/Face Error: $e');
     }
 
     _isDetecting = false;
   }
 
-  /// ─────────────────────────────────────────────────────────────────────────
-  /// ◆ منطق الأولوية + منع التكرار (Priority + Debounce) ◆
-  ///
-  /// كيف يعمل:
-  /// 1. نستخرج أسماء الكلاسات المكتشفة من الإطار الحالي
-  /// 2. نرتبها حسب الأولوية: المخاطر أولاً (سيارة، حفرة، درج، عمود)
-  /// 3. لكل كلاس: نتحقق من آخر مرة تم الإعلان عنه
-  ///    - إذا لم يمر 4 ثوانٍ → نتجاهله (Debounce)
-  ///    - إذا مر 4 ثوانٍ أو لم يُعلن من قبل → نعلن عنه
-  /// 4. نعلن عن أول كلاس فقط (الأعلى أولوية) لعدم إرباك المستخدم
-  ///
-  /// How it works:
-  /// 1. Extract detected class names from current frame
-  /// 2. Sort by priority: safety hazards FIRST (car, pothole, stairs, pole)
-  /// 3. For each class: check last announcement time
-  ///    - If < 4 seconds passed → skip (debounced)
-  ///    - If >= 4 seconds or never announced → announce it
-  /// 4. Only announce the FIRST eligible class (highest priority)
-  ///    to avoid overwhelming the user
-  /// ─────────────────────────────────────────────────────────────────────────
+  /// تحويل بايتات YUV المنسوخة إلى InputImage الخاص بـ ML Kit
+  InputImage? _inputImageFromYuvPlanes({
+    required Uint8List yBytes,
+    required Uint8List uBytes,
+    required Uint8List vBytes,
+    required Uint8List nv21,
+    required int width,
+    required int height,
+    required int yStride,
+    required int uStride,
+    required int vStride,
+    required int uPixStride,
+    required int vPixStride,
+    required int sensorOrientation,
+    required int rawFormat,
+    required int planesCount,
+  }) {
+    final imageRotation = InputImageRotationValue.fromRawValue(sensorOrientation);
+    if (imageRotation == null) return null;
+
+    if (planesCount == 3) {
+      // Android: Convert YUV_420_888 to NV21 format required by ML Kit fromBytes
+      final int ySize = width * height;
+      
+      int nvIdx = 0;
+      if (yStride == width) {
+        nv21.setRange(0, ySize, yBytes);
+        nvIdx = ySize;
+      } else {
+        for (int y = 0; y < height; y++) {
+          nv21.setRange(nvIdx, nvIdx + width, yBytes, y * yStride);
+          nvIdx += width;
+        }
+      }
+      
+      final int uvWidth = width ~/ 2;
+      final int uvHeight = height ~/ 2;
+      
+      for (int y = 0; y < uvHeight; y++) {
+        final int uRowOffset = y * uStride;
+        final int vRowOffset = y * vStride;
+        
+        for (int x = 0; x < uvWidth; x++) {
+          nv21[nvIdx++] = vBytes[vRowOffset + x * vPixStride];
+          nv21[nvIdx++] = uBytes[uRowOffset + x * uPixStride];
+        }
+      }
+      
+      return InputImage.fromBytes(
+        bytes: nv21,
+        metadata: InputImageMetadata(
+          size: Size(width.toDouble(), height.toDouble()),
+          rotation: imageRotation,
+          format: InputImageFormat.nv21,
+          bytesPerRow: width,
+        ),
+      );
+    } else {
+      // iOS: BGRA8888 format
+      final inputImageFormat = InputImageFormatValue.fromRawValue(rawFormat);
+      if (inputImageFormat == null) return null;
+      
+      return InputImage.fromBytes(
+        bytes: yBytes,
+        metadata: InputImageMetadata(
+          size: Size(width.toDouble(), height.toDouble()),
+          rotation: imageRotation,
+          format: inputImageFormat,
+          bytesPerRow: yStride,
+        ),
+      );
+    }
+  }
+
+  /// معالجة التنبيهات الصوتية بالأولويات: المخاطر أولاً ثم الوجوه ثم بقية الأجسام
   void _processDetections(List<Map<String, dynamic>> detections) {
-    // Step 1: Extract unique detected class tags from this frame
     final Set<String> detectedTags = {};
-    for (final detection in detections) {
-      final tag = detection['tag'] as String?;
+    for (final d in detections) {
+      final tag = d['tag'] as String?;
       if (tag != null && tag.isNotEmpty) {
         detectedTags.add(tag);
       }
@@ -294,70 +469,157 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
 
     if (detectedTags.isEmpty) return;
 
-    // Step 2: Sort by priority — safety hazards come FIRST
-    // ──────────────────────────────────────────────────────
-    // هذا يضمن أنه إذا تم كشف "سيارة" و "كوب" في نفس الإطار،
-    // يتم الإعلان عن "احذر، سيارة قريبة" أولاً لأنها تمثل خطراً
+    // ترتيب التنبيهات حسب الأولوية: مخاطر -> وجوه -> أجسام
     final List<String> sortedTags = detectedTags.toList()
       ..sort((a, b) {
         final aIsHazard = _safetyHazards.contains(a);
         final bIsHazard = _safetyHazards.contains(b);
-        if (aIsHazard && !bIsHazard) return -1; // a comes first
-        if (!aIsHazard && bIsHazard) return 1; // b comes first
-        return 0; // same priority
+        final aIsFace = a.startsWith('face_');
+        final bIsFace = b.startsWith('face_');
+
+        if (aIsHazard && !bIsHazard) return -1;
+        if (!aIsHazard && bIsHazard) return 1;
+        if (aIsFace && !bIsFace) return -1;
+        if (!aIsFace && bIsFace) return 1;
+        return 0;
       });
 
-    // Step 3: Find the first class that passes the debounce check
-    // ───────────────────────────────────────────────────────────
     final now = DateTime.now();
+
+    // تحديث تتبع الكائنات النشطة (Active Object Tracking)
+    // أي كائن كان معلناً عنه ولم يعد موجوداً في الإطار لـ 5 إطارات متتالية يتم تصفير موعد إعلانه
+    final Set<String> allTrackedTags = Set.from(_lastAnnouncedTime.keys);
+    for (final tag in allTrackedTags) {
+      if (detectedTags.contains(tag)) {
+        _tagMissingFrames[tag] = 0;
+      } else {
+        final missingCount = (_tagMissingFrames[tag] ?? 0) + 1;
+        _tagMissingFrames[tag] = missingCount;
+        if (missingCount >= 5) {
+          _lastAnnouncedTime.remove(tag);
+          _tagMissingFrames.remove(tag);
+        }
+      }
+    }
 
     for (final tag in sortedTags) {
       final lastTime = _lastAnnouncedTime[tag];
-
-      // Debounce check: has enough time passed since last announcement?
-      // إذا تم الإعلان عن هذا الكلاس مؤخراً (أقل من 4 ثوانٍ) → تخطيه
       if (lastTime != null && now.difference(lastTime) < _debounceDuration) {
-        continue; // Still in cooldown — skip this class
+        continue; // تحت فترة الانتظار (Debounce)
       }
 
-      // Step 4: Announce this class (it passed priority + debounce checks)
-      // ──────────────────────────────────────────────────────────────────
-      final arabicAlert = _arabicAlerts[tag];
-      if (arabicAlert != null) {
-        _lastAnnouncedTime[tag] = now; // Record announcement time
-
-        // Haptic feedback: strong vibration for hazards, light for others
-        if (_safetyHazards.contains(tag)) {
-          _haptic.heavyTap(); // ⚠️ اهتزاز قوي للمخاطر
+      String? announcementText;
+      if (tag.startsWith('face_')) {
+        if (tag == 'face_unknown') {
+          announcementText = 'شخص غريب أمامك';
         } else {
-          _haptic.lightTap(); // اهتزاز خفيف للأجسام العادية
+          final name = tag.substring(5);
+          announcementText = 'أمامك $name';
+        }
+      } else {
+        announcementText = _arabicAlerts[tag];
+      }
+
+      if (announcementText != null) {
+        _lastAnnouncedTime[tag] = now;
+        _tagMissingFrames[tag] = 0; // تم إعلانه الآن وهو مرئي
+
+        if (_safetyHazards.contains(tag)) {
+          _haptic.heavyTap(); // اهتزاز قوي للمخاطر
+        } else {
+          _haptic.lightTap(); // اهتزاز خفيف للأشياء العادية
         }
 
-        // Speak the Arabic alert
-        _tts.speak(arabicAlert);
+        _tts.speak(announcementText);
 
-        // Update UI status
         if (mounted) {
           setState(() {
-            _statusText = arabicAlert;
+            _statusText = announcementText!;
           });
         }
-
-        // Only announce ONE object per processing cycle
-        // (to avoid overlapping speech that confuses the user)
-        return;
+        return; // الإعلان عن كائن واحد رئيسي في الدورة لتجنب التداخل الصوتي
       }
     }
   }
 
-  /// ─────────────────────────────────────────────────────────────────────────
-  /// إدارة دورة حياة التطبيق
-  /// Handle app lifecycle: pause/resume camera and detection
-  /// ─────────────────────────────────────────────────────────────────────────
+  /// حوار تسجيل الاسم وتخزين الوجه عند الطلب
+  void _showRegisterFaceDialog() {
+    final textController = TextEditingController();
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) {
+        return AlertDialog(
+          backgroundColor: AppTheme.primaryBlack,
+          title: const Text(
+            'تسجيل وجه جديد',
+            style: TextStyle(color: AppTheme.primaryWhite, fontWeight: FontWeight.bold),
+            textAlign: TextAlign.right,
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'سيتم حفظ ملامح الشخص الحالي وربطها بالاسم المدخل أدناه لتنبيهك به في المرات القادمة.',
+                style: TextStyle(color: Colors.white70, fontSize: 14),
+                textAlign: TextAlign.right,
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: textController,
+                autofocus: true,
+                style: const TextStyle(color: Colors.white),
+                decoration: const InputDecoration(
+                  labelText: 'اسم الشخص',
+                  labelStyle: TextStyle(color: AppTheme.accentGreen),
+                  enabledBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(color: Colors.white30),
+                  ),
+                  focusedBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(color: AppTheme.accentGreen),
+                  ),
+                ),
+                textAlign: TextAlign.right,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('إلغاء', style: TextStyle(color: Colors.white54)),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.accentGreen,
+              ),
+              onPressed: () async {
+                final name = textController.text.trim();
+                if (name.isNotEmpty) {
+                  Navigator.pop(context);
+                  try {
+                    await _faceRecognitionService?.saveCurrentFace(name);
+                    _haptic.heavyTap();
+                    final successMsg = 'تم حفظ وجه $name بنجاح';
+                    await _tts.speak(successMsg);
+                    setState(() {
+                      _statusText = successMsg;
+                    });
+                  } catch (e) {
+                    await _tts.speak('فشل الحفظ: انتهت صلاحية الصورة المؤقتة');
+                  }
+                }
+              },
+              child: const Text('حفظ', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final ctrl = _cameraController;
-
     if (state == AppLifecycleState.inactive) {
       if (ctrl == null) return;
       try {
@@ -366,8 +628,6 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
         }
         ctrl.dispose();
       } catch (_) {}
-      // ← المهم: null-ify أولاً ثم setState حتى لا يحاول الـ widget
-      // بناء CameraPreview بكونترولر مُتلف
       _cameraController = null;
       _isCameraInitialized = false;
       if (mounted) setState(() {});
@@ -378,10 +638,6 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
     }
   }
 
-  /// ─────────────────────────────────────────────────────────────────────────
-  /// تنظيف جميع الموارد عند إغلاق الشاشة
-  /// Dispose all resources: camera, model, TTS
-  /// ─────────────────────────────────────────────────────────────────────────
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -393,43 +649,62 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
       _cameraController?.dispose();
     } catch (_) {}
     _cameraController = null;
-    _yoloService.dispose();
+    _yoloService?.dispose();
+    _faceRecognitionService?.dispose();
     _tts.stop();
     super.dispose();
   }
 
-  /// ─────────────────────────────────────────────────────────────────────────
-  /// بناء واجهة الشاشة
-  /// Build the detection screen UI
-  /// ─────────────────────────────────────────────────────────────────────────
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: AppTheme.primaryBlack,
       body: Semantics(
-        label: 'شاشة كشف الأجسام بالذكاء الاصطناعي',
-        hint: 'الكاميرا تعمل وتكشف الأجسام تلقائياً بتنبيهات صوتية',
+        label: 'شاشة كشف الأجسام بالذكاء الاصطناعي والتعرف على الوجوه',
+        hint: 'تكتشف الكاميرا الوجوه والأجسام المحيطة وتقوم بنطقها بصوت عالي',
         child: Stack(
           fit: StackFit.expand,
           children: [
-            // Layer 1: Camera Preview
+            // الكاميرا
             _buildCameraPreview(),
 
-            // Layer 2: Detection Bounding Boxes
+            // مربعات الكشف التراكبية
             if (_detections.isNotEmpty) _buildDetectionBoxes(),
 
-            // Layer 3: Top gradient with title
+            // التراكب العلوي
             _buildTopOverlay(),
 
-            // Layer 4: Bottom status bar
+            // التراكب السفلي
             _buildBottomOverlay(),
+
+            // زر تسجيل الوجه عند رصد شخص غريب
+            if (_faceRecognitionService != null && _faceRecognitionService!.latestUnknownFace != null)
+              Positioned(
+                bottom: 140,
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: FloatingActionButton.extended(
+                    onPressed: _showRegisterFaceDialog,
+                    backgroundColor: AppTheme.accentGreen,
+                    icon: const Icon(Icons.person_add_rounded, color: Colors.white),
+                    label: const Text(
+                      'سجل هذا الشخص',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
     );
   }
 
-  /// ─── Camera Preview ───
   Widget _buildCameraPreview() {
     if (!_isCameraInitialized || _cameraController == null) {
       return Container(
@@ -457,10 +732,8 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
       );
     }
 
-    // Fit camera preview to fill screen
     final size = MediaQuery.of(context).size;
     final previewSize = _cameraController!.value.previewSize!;
-    // final scale = size.width / previewSize.height;
 
     return ClipRect(
       child: OverflowBox(
@@ -474,7 +747,7 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
     );
   }
 
-  /// ─── Detection Bounding Boxes Overlay ───
+  /// رسم مربعات الاكتشاف على الشاشة
   Widget _buildDetectionBoxes() {
     if (_cameraController == null ||
         !_cameraController!.value.isInitialized ||
@@ -482,54 +755,88 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
       return const SizedBox.shrink();
     }
 
-    // Since our custom YOLO service returns class names only (no box coordinates),
-    // we show detected labels as floating chips on the camera view.
-    return Positioned(
-      bottom: 120,
-      left: 16,
-      right: 16,
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        alignment: WrapAlignment.center,
+    final size = MediaQuery.of(context).size;
+    final previewSize = _cameraController!.value.previewSize!;
+    final previewWidth = size.width;
+    final previewHeight = size.width * previewSize.width / previewSize.height;
+    final topOffset = (size.height - previewHeight) / 2;
+
+    return Positioned.fill(
+      child: Stack(
         children: _detections.map((detection) {
           final tag = detection['tag'] as String? ?? '';
+          final bool isFace = detection['isFace'] as bool? ?? false;
           final bool isHazard = _safetyHazards.contains(tag);
-          final Color chipColor = isHazard ? AppTheme.accentRed : AppTheme.accentGreen;
-          final String arabicLabel = _arabicAlerts[tag] ?? tag;
+          
+          final Color boxColor = isFace
+              ? (tag == 'face_unknown' ? AppTheme.accentYellow : AppTheme.accentGreen)
+              : (isHazard ? AppTheme.accentRed : AppTheme.accentGreen);
 
-          return Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            decoration: BoxDecoration(
-              color: chipColor.withValues(alpha: 0.85),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: Colors.white24, width: 1),
-              boxShadow: [
-                BoxShadow(
-                  color: chipColor.withValues(alpha: 0.4),
-                  blurRadius: 8,
-                  spreadRadius: 1,
-                ),
-              ],
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  isHazard ? Icons.warning_rounded : Icons.check_circle_rounded,
-                  color: Colors.white,
-                  size: 16,
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  arabicLabel,
-                  style: const TextStyle(
-                    color: AppTheme.primaryWhite,
-                    fontSize: 14,
-                    fontWeight: FontWeight.bold,
+          String arabicLabel;
+          if (isFace) {
+            arabicLabel = detection['name'] as String? ?? 'شخص غريب';
+          } else {
+            arabicLabel = _arabicAlerts[tag] ?? tag;
+          }
+
+          final double x1 = detection['x1'] as double? ?? 0.0;
+          final double y1 = detection['y1'] as double? ?? 0.0;
+          final double x2 = detection['x2'] as double? ?? 0.0;
+          final double y2 = detection['y2'] as double? ?? 0.0;
+          final double conf = detection['confidence'] as double? ?? 0.0;
+
+          // تحويل الإحداثيات: YOLO عريض (يحتاج تدوير 90 درجة)، والوجه طولي جاهز
+          double px1, py1, px2, py2;
+          if (isFace) {
+            px1 = x1;
+            py1 = y1;
+            px2 = x2;
+            py2 = y2;
+          } else {
+            px1 = 1.0 - y2;
+            py1 = x1;
+            px2 = 1.0 - y1;
+            py2 = x2;
+          }
+
+          final double left = px1 * previewWidth;
+          final double top = topOffset + py1 * previewHeight;
+          final double width = (px2 - px1) * previewWidth;
+          final double height = (py2 - py1) * previewHeight;
+
+          return Positioned(
+            left: left.clamp(0.0, size.width),
+            top: top.clamp(0.0, size.height),
+            width: width.clamp(10.0, size.width),
+            height: height.clamp(10.0, size.height),
+            child: Container(
+              decoration:BoxDecoration( 
+                border: Border.all(
+                color: boxColor,
+                width: 3,
+              )),
+              
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Positioned(
+                    top: -24,
+                    left: -3,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      color: boxColor,
+                      child: Text(
+                        '$arabicLabel ${(conf * 100).toStringAsFixed(0)}%',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           );
         }).toList(),
@@ -537,8 +844,6 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
     );
   }
 
-
-  /// ─── Top Gradient Overlay ───
   Widget _buildTopOverlay() {
     return Positioned(
       top: 0,
@@ -563,7 +868,6 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
         ),
         child: Row(
           children: [
-            // Back button
             Semantics(
               label: 'رجوع',
               button: true,
@@ -583,30 +887,28 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
                 ),
               ),
             ),
-            const Spacer(),
-            // Title
-            Semantics(
-              header: true,
-              child: const Text(
-                'كشف الأجسام',
-                style: TextStyle(
-                  color: AppTheme.primaryWhite,
-                  fontSize: AppTheme.fontSizeLarge,
-                  fontWeight: FontWeight.bold,
+            const SizedBox(width: 16),
+            Expanded(
+              child: Semantics(
+                header: true,
+                child: const Text(
+                  'كشف الأجسام والوجوه',
+                  style: TextStyle(
+                    color: AppTheme.primaryWhite,
+                    fontSize: AppTheme.fontSizeLarge,
+                    fontWeight: FontWeight.bold,
+                  ),
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
             ),
-            const Spacer(),
-            const SizedBox(width: 40), // Balance for back button
           ],
         ),
       ),
     );
   }
 
-  /// ─── Bottom Status Bar Overlay ───
   Widget _buildBottomOverlay() {
-    // Determine status icon and color
     IconData statusIcon;
     Color statusColor;
 
@@ -614,7 +916,6 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
       statusIcon = Icons.hourglass_top;
       statusColor = AppTheme.primaryWhite;
     } else if (_detections.isNotEmpty) {
-      // Check if any detection is a hazard
       final hasHazard = _detections.any(
         (d) => _safetyHazards.contains(d['tag'] as String? ?? ''),
       );
@@ -649,7 +950,6 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            // Status indicator
             Semantics(
               liveRegion: true,
               label: _statusText,
@@ -673,10 +973,9 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
               ),
             ),
             const SizedBox(height: 8),
-            // Detection count
             if (_detections.isNotEmpty)
               Text(
-                'تم كشف ${_detections.length} جسم',
+                'تم كشف ${_detections.length} كائن',
                 style: TextStyle(
                   color: AppTheme.primaryWhite.withValues(alpha: 0.7),
                   fontSize: 16,
@@ -684,7 +983,7 @@ class _YoloDetectionScreenState extends State<YoloDetectionScreen>
               ),
             const SizedBox(height: 4),
             Text(
-              'يعمل بدون إنترنت • كشف مستمر',
+              'يعمل بدون إنترنت • كشف مستمر وتعرف على الوجوه',
               style: TextStyle(
                 color: AppTheme.primaryWhite.withValues(alpha: 0.5),
                 fontSize: 14,

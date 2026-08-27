@@ -25,10 +25,13 @@ dependencies:
   # YOLOv8 TFLite Object Detection (Offline)
   tflite_flutter: 0.10.3
   image: ^4.1.7
+  google_mlkit_face_detection: ^0.12.0
 
   # Storage & Utilities
   path_provider: ^2.1.5
   shared_preferences: ^2.3.5
+  sqflite: ^2.3.3+1
+  path: ^1.9.0
 
   # Haptic Feedback
   vibration: ^3.0.0
@@ -50,3 +53,4 @@ flutter:
   assets:
     - assets/labels/labels.txt
     - assets/model/model.tflite
+    - assets/model/mobilefacenet.tflite

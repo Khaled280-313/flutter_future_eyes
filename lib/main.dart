@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'app.dart';
+import 'core/services/database_service.dart';
 import 'core/services/tts_service.dart';
 import 'core/services/haptic_service.dart';
 import 'features/registration/data/repositories/user_repository.dart';
@@ -25,6 +26,10 @@ void main() async {
       systemNavigationBarIconBrightness: Brightness.light,
     ),
   );
+
+  // Initialize SQLite Database
+  final dbService = DatabaseService();
+  await dbService.initialize();
 
   // Initialize core services
   final ttsService = TtsService();
